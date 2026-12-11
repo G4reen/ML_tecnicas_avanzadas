@@ -1,5 +1,5 @@
 # Pipeline integrado de Deep Learning para clasificar letras de puño cerrado en lenguaje de señas (ASL): MLP vs CNN optimizadas
-Evaluación Parcial N°3 – TLY1101 Técnicas Avanzadas de Machine Learning I
+Evaluación Parcial N°3 y Evaluación Final Transversal – Técnicas Avanzadas de Machine Learning I
 
 **Integrantes:** Bastian Sepulveda, Nicolas Bravo, Marcelo Obreque
 
@@ -28,10 +28,38 @@ Sign Language MNIST (Kaggle): https://www.kaggle.com/datasets/datamunge/sign-lan
 
 **Variante propia (sin cambios respecto a la EP1 y la EP2, para mantener la trazabilidad):** solo las letras de puño cerrado o dedos recogidos (A, E, M, N, S, T), con el 100% de sus imágenes: 6.674 de train y 2.008 de test. Se distinguen casi solo por la posición del pulgar y la forma del puño.
 
+### Justificación del dataset
+Se eligió **Sign Language MNIST** porque (1) el problema tiene un propósito de inclusión claro (traducir letras ASL a texto), (2) son imágenes de 28×28 en escala de grises, que permiten comparar de forma justa una MLP (vector de 784 píxeles) y una CNN (imagen 28×28×1) con el mismo costo de cómputo, y (3) las letras de puño cerrado (A, E, M, N, S, T) son **visualmente muy parecidas**: se distinguen casi solo por la posición del pulgar, lo que hace que el problema sea difícil y que se note la diferencia entre aplanar la imagen y usar convoluciones. Se mantiene el mismo dataset y variante de la EP1 y la EP2 para conservar la trazabilidad.
+
+**Variante propia declarada:** 6 clases (A, E, M, N, S, T), 100% de sus imágenes, semilla 42 y validación independiente tomada del archivo de test (ver tabla de trazabilidad).
+
 ## Preparación y EDA
 - Sin nulos ni duplicados. Píxeles entre 0 y 255 (media 164,2). Train razonablemente balanceado (957 a 1.199 imágenes por clase, razón máx/mín 1,25); test **no** balanceado (246 a 498 por clase, razón 2,02), por lo que además del accuracy se reportan Precision, Recall, F1 macro y recall por clase.
 - Normalización /255 y one-hot. Formato `(784,)` para la MLP y `(28, 28, 1)` para la CNN.
 - **Validación independiente:** el train se usa solo para entrenar y el archivo de test (otras manos) se divide 50/50 estratificado (semilla 42): 1.004 imágenes de **validación** (Early Stopping y selección de modelos) y 1.004 de **test final** (solo se reporta). Limitación: el dataset no trae identificador de persona, así que las dos mitades podrían compartir manos.
+
+## Trazabilidad (resumen para reproducir y defender)
+| Elemento | Valor |
+|---|---|
+| Dataset | Sign Language MNIST (Kaggle, datamunge), archivos `data/sign_mnist_train.csv` y `data/sign_mnist_test.csv` |
+| Clases seleccionadas | A, E, M, N, S, T (6 clases; se excluyen J y Z, que requieren movimiento) |
+| Semilla | 42 (global: Python, NumPy y TensorFlow); confirmación de la MLP con 7 y 123 |
+| Partición | **Train:** 6.674 imágenes del archivo de train. **Validación:** 1.004 imágenes (50% estratificado del archivo de test). **Test final:** 1.004 imágenes (el otro 50%). `train_test_split(test_size=0.5, stratify=label, random_state=42)` |
+| Transformaciones | División por 255; one-hot (`LabelBinarizer`); `(784,)` para la MLP y `(28, 28, 1)` para la CNN; Data Augmentation solo en la CNN y solo al entrenar (traslación 0,1, rotación 0,05, zoom 0,1; sin volteo horizontal) |
+| Arquitecturas | MLP: Dense(256, ReLU) → Dropout(0,3) → Dense(6, softmax). CNN: 2 × [Conv3×3 + BatchNorm + ReLU + MaxPool] (32 y 64 filtros) → Flatten → Dense(128) → Dropout(0,3) → Dense(6, softmax) |
+| Hiperparámetros finales | Adam; MLP lr 3e-4, dropout 0,3, L2 0; CNN lr 1e-3, dropout 0,3, L2 1e-4, BatchNorm; batch 64; Early Stopping `patience=5` sobre `val_loss`; máx. 30 épocas (40 en la búsqueda de la CNN). Detalle en `models/hiperparametros_finales.json` |
+| Criterio de selección | Menor `val_loss` (desempate: mayor `val_acc`), fijado antes de ver resultados; el test final solo se reporta |
+
+### Anexo de trazabilidad: decisiones, pruebas y cambios
+| # | Decisión / prueba | Resultado | Cambio aplicado |
+|---|---|---|---|
+| 1 | Reutilizar dataset, variante, split y semilla de la EP1 y la EP2 | Líneas base reproducidas: MLP 79,4% (EP1: 79,4%), CNN 93,6% (EP2: 92,5%) | Se acepta la diferencia de ±2 puntos como variación de entorno |
+| 2 | Validación independiente (mitad del archivo de test) | Early Stopping y selección de modelos ya no usan el test final | Test final solo se reporta |
+| 3 | Regularización una técnica a la vez + combinación | MLP: Dropout y BatchNorm mejoran, L2 no aporta, combinar empeora. CNN: Data Augmentation es la de mayor impacto (`val_loss` 0,276 → 0,038) | Se eligen `MLP + Dropout` y `CNN + Dropout + L2 + BN + Aug` |
+| 4 | Early Stopping apagado | Sin él, `val_loss` sube (MLP 0,574 → 0,743; CNN 0,276 → 0,403) y la CNN entrena 3 veces más lento | Se mantiene `patience=5` |
+| 5 | Grid Search por factor (un hiperparámetro a la vez) | MLP: `val_loss` 0,551 → 0,531, pero con 3 semillas la mejora es ruido. CNN: la configuración de partida resultó ser la mejor | Se conservan las configuraciones; el aporte vino de la regularización |
+| 6 | Auditoría: matriz de confusión, Grad-CAM, SHAP, traslación | MLP confunde M, N y S entre sí; la CNN tiene focos fuera de la mano (bordes); ambas pierden accuracy al desplazar la imagen | Sesgos y mitigaciones documentados abajo |
+| 7 | Predicciones sobre imágenes de prueba (sección 8.5 del notebook) | La CNN acierta las 12 imágenes mostradas; la MLP falla en E→S, S→M y S→E | Figura `images/ep3_predicciones_test.png` |
 
 ## Metodología (CRISP-DM)
 1. Comprensión del negocio (problema, objetivos y KPIs)  2. Comprensión de los datos (EDA)  3. Preparación de datos (normalización, one-hot, validación independiente)  4. Modelado (MLP y CNN, regularización y optimización de hiperparámetros)  5. Evaluación (múltiples métricas, matrices de confusión, XAI, sesgos y robustez, comparación MLP vs CNN)  6. Conclusiones / despliegue futuro (modelos guardados en `models/`; no se despliega en producción sin validar antes con manos, fondos y cámaras nuevos).
@@ -112,6 +140,11 @@ Cada técnica se aplicó **sola** sobre la línea base, más una combinación de
 - **Grad-CAM (CNN):** en A, E, M, N y S la atención cae sobre dedos y nudillos (plausible); en la T es más difusa y en M, S y E aparecen focos en bordes o esquinas, pistas que no son la seña. **SHAP (MLP):** mapa disperso y ruidoso, sin forma de mano clara y con atribuciones en los bordes. Son 6 ejemplos: inspección cualitativa, no una prueba.
 - Los tiempos dependen del hardware y los resultados pueden variar levemente según la versión de TensorFlow.
 
+## Evidencia de funcionamiento (predicciones sobre imágenes de prueba)
+Se cargaron los modelos guardados en `models/` y se clasificaron 12 imágenes del test final (2 por letra, elegidas con la semilla 42), mostrando la letra real, la predicción y la confianza (probabilidad softmax máxima) de cada modelo. La CNN acierta las 12 con confianza de 98% a 100%; la MLP falla 3 (E→S con 73%, S→M con 38% y S→E con 94%), y en una de ellas se equivoca con confianza alta, lo que muestra que **la confianza de la MLP no es un buen indicador de acierto**.
+
+![Predicciones sobre el test final](images/ep3_predicciones_test.png)
+
 ## Sesgos, implicancias éticas y modelo recomendado
 | Fuente de sesgo | Evidencia | Mitigación |
 |---|---|---|
@@ -172,3 +205,5 @@ Referencias: Kaggle *Sign Language MNIST* (datamunge); Chapman et al. (2000) *CR
 ![Grad-CAM y SHAP](images/ep3_xai.png)
 
 ![Comparación MLP vs CNN](images/ep3_comparacion_final.png)
+
+![Predicciones sobre el test final](images/ep3_predicciones_test.png)
